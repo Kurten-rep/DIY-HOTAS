@@ -15,7 +15,7 @@ USBHIDGamepad Gamepad;
 #define RGB_PIN 48        // Onboard ESP32-S3 WS2812B LED (Change to 38 if using DevKit variant)
 #define BAUD_RATE 500000  
 #define PACKET_SIZE 10    
-#define SLEEP_TIMEOUT_MS 3000
+#define SLEEP_TIMEOUT_MS 60000
 
 // ---------- AXIS CONFIGURATION SWITCHES ----------
 const bool INVERT_X = false;   
