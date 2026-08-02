@@ -87,44 +87,26 @@ int32_t getCleanHID(float filteredVal, int minV, int cenV, int maxV, bool invert
 /**
  * Enters Light Sleep Mode with Orange LED
  */
-void enterTelemetryLightSleep(unsigned long &lastPacketTime) {
-  // 1. Release all HID inputs on sleep
+void enterTelemetryDeepSleep() {
+  // 1. Release all HID inputs before sleeping
   for (uint8_t i = 0; i < 32; i++) {
     Gamepad.releaseButton(i);
   }
   Gamepad.leftStick(0, 0);
 
-  Serial.println("\n[POWER] Telemetry lost. Setting LED to ORANGE and entering Light Sleep...");
+  Serial.println("\n[POWER] Telemetry lost. Setting LED to DIM ORANGE and entering Deep Sleep...");
   Serial.flush();
 
-  // 2. Set LED to ORANGE (R: 255, G: 40, B: 0)
-  setRGBColor(75, 12, 0);
+  // 2. Set LED to DIM ORANGE (~15% Brightness: R: 38, G: 6, B: 0)
+  setRGBColor(38, 6, 0);
+  vTaskDelay(pdMS_TO_TICKS(50)); // Allow serial & LED buffers to clear
 
-  // 3. Enable internal pull-up resistor on RX pin
-  gpio_set_pull_mode((gpio_num_t)RX_PIN, GPIO_PULLUP_ONLY);
+  // 3. Configure GPIO Wakeup on the RX pin (Falling edge / Start bit)
+  // When the transmitter starts sending data, the RX line pulls LOW, waking the MCU.
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)RX_PIN, 0); 
 
-  // 4. Configure Wakeup on Falling Edge (Start bit transition)
-  gpio_wakeup_enable((gpio_num_t)RX_PIN, GPIO_INTR_LOW_LEVEL);
-  esp_sleep_enable_gpio_wakeup();
-
-  // 5. ENTER LIGHT SLEEP
-  esp_light_sleep_start();
-
-  // =========================================================================
-  // WAKEUP POINT
-  // =========================================================================
-
-  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
-  lastPacketTime = millis();
-  
-  // --- RESET FILTER MEMORY & REPORT TO CENTER IMMEDIATELY ---
-  fX = X_CENTER;
-  fY = Y_CENTER;
-  Gamepad.leftStick(0, 0);
-
-  // 6. Set LED back to BLUE upon wakeup
-  setRGBColor(0, 0, 75);
-  Serial.println("[POWER] Woken up by UART activity! Resetting axes to center...");
+  // 4. Enter Deep Sleep (shuts down CPU, RAM, and USB PHY cleanly)
+  esp_deep_sleep_start();
 }
 
 /**
@@ -136,7 +118,7 @@ void ProcessingLoop(void *pvParameters) {
   unsigned long lastPacketTime = millis();
 
   // Set initial status color to BLUE on start
-  setRGBColor(0, 0, 75);
+  setRGBColor(0, 0, 38);
 
   // Wait 2 seconds for USB Stack handshake
   vTaskDelay(pdMS_TO_TICKS(2000));
@@ -162,7 +144,7 @@ void ProcessingLoop(void *pvParameters) {
 
         // Validate CRC-8 Checksum
         if (getCRC8(&packet[1], 8) == packet[9]) {
-          validPackets++;
+          //validPackets++;
 
           // Extract Raw 12-bit AS5600 Axes
           uint16_t raw1 = ((uint16_t)packet[1] << 8) | packet[2];
@@ -218,7 +200,7 @@ void ProcessingLoop(void *pvParameters) {
 
     // --- INACTIVITY WATCHDOG ---
     if (millis() - lastPacketTime > SLEEP_TIMEOUT_MS) {
-      enterTelemetryLightSleep(lastPacketTime);
+      enterTelemetryDeepSleep();
     }
 
     vTaskDelay(pdMS_TO_TICKS(1));
