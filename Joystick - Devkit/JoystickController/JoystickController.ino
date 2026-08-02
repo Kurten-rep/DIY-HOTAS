@@ -20,7 +20,10 @@
 const uint8_t AS5600_ADDR = 0x36;
 const uint16_t MAX_JUMP = 600;
 
-uint16_t lastX = 2048, lastY = 2048;
+// Global tracker variables (initialized to 0 initially, will be dynamically seeded on boot)
+uint16_t lastX = 0, lastY = 0;
+bool sensorsInitialized = false;
+
 TaskHandle_t FlightTaskHandle = NULL;
 
 /* ===========================================================
@@ -50,6 +53,20 @@ void configureAS5600Registers(TwoWire &bus) {
 }
 
 /* ===========================================================
+ * Direct Raw Angle Reader (For Clean Boot Initialization)
+ * =========================================================== */
+uint16_t readRawAngleDirect(TwoWire &bus) {
+  bus.beginTransmission(AS5600_ADDR);
+  bus.write(0x0E); // ANGLE register MSB
+  if (bus.endTransmission() != 0) return 0;
+
+  if (bus.requestFrom(AS5600_ADDR, (uint8_t)2) == 2) {
+    return ((bus.read() << 8) | bus.read()) & 0x0FFF;
+  }
+  return 0;
+}
+
+/* ===========================================================
  * Safe I2C Angle Reader with Timeout Guard
  * =========================================================== */
 uint16_t readValidatedAngle(TwoWire &bus, uint16_t &lastVal) {
@@ -59,7 +76,13 @@ uint16_t readValidatedAngle(TwoWire &bus, uint16_t &lastVal) {
 
   uint8_t bytesRead = bus.requestFrom(AS5600_ADDR, (uint8_t)2);
   if (bytesRead == 2) {
-    uint16_t raw = (bus.read() << 8) | bus.read();
+    uint16_t raw = ((bus.read() << 8) | bus.read()) & 0x0FFF;
+
+    // If sensors haven't been seeded yet, snap directly to the first valid read
+    if (!sensorsInitialized) {
+      lastVal = raw;
+      return lastVal;
+    }
 
     // 1. Shortest distance across 12-bit circular space (0..4095)
     int16_t diff = (int16_t)raw - (int16_t)lastVal;
@@ -129,6 +152,11 @@ void FlightLoopTask(void *pvParameters) {
     uint16_t x = readValidatedAngle(Wire,  lastX);
     uint16_t y = readValidatedAngle(Wire1, lastY);
 
+    // Mark sensors as successfully initialized after the first run pass
+    if (!sensorsInitialized) {
+      sensorsInitialized = true;
+    }
+
     // 2. Read 32 Digital Buttons
     uint32_t btns = readButtons();
 
@@ -187,8 +215,16 @@ void setup() {
   Wire.setTimeOut(10);
   Wire1.setTimeOut(10);
 
+  // CRITICAL FIX: Give the AS5600 hardware encoders 150ms to boot up and stabilize
+  vTaskDelay(pdMS_TO_TICKS(150));
+
   configureAS5600Registers(Wire);
   configureAS5600Registers(Wire1);
+
+  // Pre-seed tracking variables directly from actual hardware registers on boot
+  // Prevents defaulting to hardcoded 2048 mid-points before the first loop pass
+  lastX = readRawAngleDirect(Wire);
+  lastY = readRawAngleDirect(Wire1);
 
   // 5. Start Telemetry Task on Core 1
   xTaskCreatePinnedToCore(
