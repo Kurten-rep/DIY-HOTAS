@@ -1,35 +1,53 @@
-#include <Wire.h>
-#include <WiFi.h>
-#include "esp_wifi.h"
+/* ===========================================================
+ * Project: Zero-Latency USB HID HOTAS Receiver (with RGB LED)
+ * Platform: ESP32-S3 (Native USB CDC + OTG Dual Enumeration)
+ * =========================================================== */
+
+#include "USB.h"
+#include "USBHIDGamepad.h"
 #include "driver/gpio.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 
-/* ===========================================================
- * Hardware Definitions & Pin Mapping
- * =========================================================== */
-#define PIN_PL    13  // Shift Register Latch (/PL)
-#define PIN_CP    18  // Shift Register Clock (CP)
-#define PIN_Q7    19  // Shift Register Data Out (Q7)
+// Initialize USB HID Gamepad instance
+USBHIDGamepad Gamepad;
 
-#define TX2_PIN   16  // Hardware UART2 TX -> Connect to ESP32-S3 RX (GPIO 1)
-#define RX2_PIN   17  // Hardware UART2 RX (Dummy)
+// ---------- BOARD HARDWARE CONFIGURATION ----------
+#define RX_PIN 1          // GPIO 1 used as Serial1 RX
+#define RGB_PIN 48        // Onboard ESP32-S3 WS2812B LED (Change to 38 if using DevKit variant)
+#define BAUD_RATE 500000  
+#define PACKET_SIZE 10    
+#define SLEEP_TIMEOUT_MS 60000
 
-#define BAUD_RATE 500000 // Upped to 500k to ensure zero UART FIFO backpressure at 1kHz
+// ---------- AXIS CONFIGURATION SWITCHES ----------
+const bool INVERT_X = false;   
+const bool INVERT_Y = false;  
+const bool SWAP_AXES = false; 
 
-const uint8_t AS5600_ADDR = 0x36;
-const uint16_t MAX_JUMP = 600;
+// ---------- CALIBRATION METRICS ----------
+const int X_MIN = 2350, X_MAX = 2788, X_CENTER = 2544; 
+const int Y_MIN = 2475, Y_MAX = 2898, Y_CENTER = 2682;
 
-// Global tracker variables (initialized to 0 initially, will be dynamically seeded on boot)
-uint16_t lastX = 0, lastY = 0;
-bool sensorsInitialized = false;
+// ---------- FILTER & DEADZONE ----------
+const float alpha = 0.25;
+const int deadzone = 20;
 
-TaskHandle_t FlightTaskHandle = NULL;
+float fX = X_CENTER, fY = Y_CENTER;
 
-/* ===========================================================
- * CRC-8 Checksum (Polynomial 0x31)
- * =========================================================== */
-inline uint8_t getCRC8(const uint8_t *data, uint8_t len) {
+// ---------- DIAGNOSTIC METRICS ----------
+volatile uint32_t validPackets = 0;
+volatile uint32_t crcErrors    = 0;
+volatile uint32_t syncLosses   = 0;
+
+/**
+ * Sets WS2812B LED Color using built-in Arduino ESP32 driver
+ */
+void setRGBColor(uint8_t r, uint8_t g, uint8_t b) {
+    rgbLedWrite(RGB_PIN, r, g, b);
+}
+
+/**
+ * Calculates CRC-8 (polynomial 0x31) over payload.
+ */
+uint8_t getCRC8(const uint8_t *data, uint8_t len) {
   uint8_t crc = 0x00;
   for (uint8_t b = 0; b < len; b++) {
     crc ^= data[b];
@@ -41,203 +59,169 @@ inline uint8_t getCRC8(const uint8_t *data, uint8_t len) {
   return crc;
 }
 
-/* ===========================================================
- * AS5600 Hardware Registers Setup
- * =========================================================== */
-void configureAS5600Registers(TwoWire &bus) {
-  bus.beginTransmission(AS5600_ADDR);
-  bus.write(0x07); // CONF register MSB
-  bus.write(0x00); // Power Normal, No Hysteresis
-  bus.write(0x3C); // Fast Filter Threshold 6 LSB
-  bus.endTransmission();
-}
+/**
+ * Maps filtered raw ADC values to standard HID signed axes (-127 to +127).
+ */
+int32_t getCleanHID(float filteredVal, int minV, int cenV, int maxV, bool invert) {
+  int32_t raw = (int32_t)filteredVal;
+  if (raw < minV) raw = minV;
+  if (raw > maxV) raw = maxV;
+  
+  if (abs(raw - cenV) < deadzone) return 0;
 
-/* ===========================================================
- * Direct Raw Angle Reader (For Clean Boot Initialization)
- * =========================================================== */
-uint16_t readRawAngleDirect(TwoWire &bus) {
-  bus.beginTransmission(AS5600_ADDR);
-  bus.write(0x0E); // ANGLE register MSB
-  if (bus.endTransmission() != 0) return 0;
-
-  if (bus.requestFrom(AS5600_ADDR, (uint8_t)2) == 2) {
-    return ((bus.read() << 8) | bus.read()) & 0x0FFF;
-  }
-  return 0;
-}
-
-/* ===========================================================
- * Safe I2C Angle Reader with Timeout Guard
- * =========================================================== */
-uint16_t readValidatedAngle(TwoWire &bus, uint16_t &lastVal) {
-  bus.beginTransmission(AS5600_ADDR);
-  bus.write(0x0E); // ANGLE register MSB
-  if (bus.endTransmission() != 0) return lastVal; // Bus drop protection
-
-  uint8_t bytesRead = bus.requestFrom(AS5600_ADDR, (uint8_t)2);
-  if (bytesRead == 2) {
-    uint16_t raw = ((bus.read() << 8) | bus.read()) & 0x0FFF;
-
-    // If sensors haven't been seeded yet, snap directly to the first valid read
-    if (!sensorsInitialized) {
-      lastVal = raw;
-      return lastVal;
-    }
-
-    // 1. Shortest distance across 12-bit circular space (0..4095)
-    int16_t diff = (int16_t)raw - (int16_t)lastVal;
-    if (diff > 2048)  diff -= 4096;
-    if (diff < -2048) diff += 4096;
-
-    // 2. Anti-Spike Filter
-    if (abs(diff) > MAX_JUMP) return lastVal;
-
-    // 3. Anti-Jitter Deadband
-    if (abs(diff) <= 2) return lastVal;
-
-    // 4. Exponential Moving Average (EMA) Smoothing (alpha = 0.25)
-    int16_t smoothedDiff = (int16_t)(diff * 0.25f);
-    int32_t newPos = (int32_t)lastVal + smoothedDiff;
-
-    if (newPos >= 4096) newPos -= 4096;
-    if (newPos < 0)     newPos += 4096;
-
-    lastVal = (uint16_t)newPos;
-    return lastVal;
+  int32_t cleanStep;
+  if (!invert) {
+    if (raw < cenV) cleanStep = map(raw, minV, cenV, -127, 0);
+    else            cleanStep = map(raw, cenV, maxV, 0, 127);
+  } else {
+    if (raw < cenV) cleanStep = map(raw, minV, cenV, 127, 0);
+    else            cleanStep = map(raw, cenV, maxV, 0, -127);
   }
 
-  return lastVal;
+  if (cleanStep > 127)   cleanStep = 127;
+  if (cleanStep < -127)  cleanStep = -127;
+
+  return cleanStep;
 }
 
-/* ===========================================================
- * Fast Shift-Register Button Reader (Portable IDF Driver Calls)
- * =========================================================== */
-inline uint32_t readButtons() {
-  uint32_t data = 0;
-
-  // Latch parallel inputs: Pulse PL LOW -> HIGH
-  gpio_set_level((gpio_num_t)PIN_PL, 0);
-  esp_rom_delay_us(1);
-  gpio_set_level((gpio_num_t)PIN_PL, 1);
-  esp_rom_delay_us(1);
-
-  // Read 32 bits (MSB-first)
-  for (int i = 0; i < 32; i++) {
-    if (gpio_get_level((gpio_num_t)PIN_Q7)) {
-      data |= (1UL << (31 - i));
-    }
-
-    // Pulse Shift Clock (CP) HIGH -> LOW
-    gpio_set_level((gpio_num_t)PIN_CP, 1);
-    esp_rom_delay_us(1);
-    gpio_set_level((gpio_num_t)PIN_CP, 0);
-    esp_rom_delay_us(1);
+/**
+ * Enters Light Sleep Mode with Orange LED
+ */
+void enterTelemetryDeepSleep() {
+  // 1. Release all HID inputs before sleeping
+  for (uint8_t i = 0; i < 32; i++) {
+    Gamepad.releaseButton(i);
   }
+  Gamepad.leftStick(0, 0);
 
-  return data;
+  Serial.println("\n[POWER] Telemetry lost. Setting LED to DIM ORANGE and entering Deep Sleep...");
+  Serial.flush();
+
+  // 2. Set LED to DIM ORANGE (~15% Brightness: R: 38, G: 6, B: 0)
+  setRGBColor(38, 6, 0);
+  vTaskDelay(pdMS_TO_TICKS(50)); // Allow serial & LED buffers to clear
+
+  // 3. Configure GPIO Wakeup on the RX pin (Falling edge / Start bit)
+  // When the transmitter starts sending data, the RX line pulls LOW, waking the MCU.
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)RX_PIN, 0); 
+
+  // 4. Enter Deep Sleep (shuts down CPU, RAM, and USB PHY cleanly)
+  esp_deep_sleep_start();
 }
 
-/* ===========================================================
- * FlightLoop Task (Core 1 Real-Time Thread)
- * =========================================================== */
-void FlightLoopTask(void *pvParameters) {
-  TickType_t xLastWakeTime = xTaskGetTickCount();
-  const TickType_t xFrequency = pdMS_TO_TICKS(1); // 1 ms target cycle
+/**
+ * Processing Task pinned to Core 0 (Zero-Drift Hardware Purge Loop)
+ */
+void ProcessingLoop(void *pvParameters) {
+  uint8_t packet[PACKET_SIZE];
+  unsigned long lastLogTime = 0;
+  unsigned long lastPacketTime = millis();
 
-  uint8_t packet[10];
-  packet[0] = 0xAA; // Fixed Sync Header Byte
+  // Set initial status color to BLUE on start
+  setRGBColor(0, 0, 38);
+
+  // Wait 2 seconds for USB Stack handshake
+  vTaskDelay(pdMS_TO_TICKS(2000));
 
   for (;;) {
-    // 1. Read I2C Angles
-    uint16_t x = readValidatedAngle(Wire,  lastX);
-    uint16_t y = readValidatedAngle(Wire1, lastY);
+    int avail = Serial1.available();
 
-    // Mark sensors as successfully initialized after the first run pass
-    if (!sensorsInitialized) {
-      sensorsInitialized = true;
+    // Zero-Drift Hardware Backlog Purge
+    if (avail > PACKET_SIZE) {
+      int bytesToDump = avail - PACKET_SIZE;
+      for (int i = 0; i < bytesToDump; i++) {
+        Serial1.read();
+      }
     }
 
-    // 2. Read 32 Digital Buttons
-    uint32_t btns = readButtons();
+    // Process when a full frame is available
+    if (Serial1.available() >= PACKET_SIZE) {
+      if (Serial1.peek() == 0xAA) {
+        Serial1.readBytes(packet, PACKET_SIZE);
 
-    // 3. Assemble 10-byte Frame
-    packet[1] = (uint8_t)(x >> 8);
-    packet[2] = (uint8_t)(x & 0xFF);
-    packet[3] = (uint8_t)(y >> 8);
-    packet[4] = (uint8_t)(y & 0xFF);
-    packet[5] = (uint8_t)(btns >> 24);
-    packet[6] = (uint8_t)(btns >> 16);
-    packet[7] = (uint8_t)(btns >> 8);
-    packet[8] = (uint8_t)(btns & 0xFF);
-    packet[9] = getCRC8(&packet[1], 8);
+        // Reset inactivity timer on full frame receipt
+        lastPacketTime = millis();
 
-    // 4. Send frame to ESP32-S3 Receiver
-    Serial2.write(packet, 10);
+        // Validate CRC-8 Checksum
+        if (getCRC8(&packet[1], 8) == packet[9]) {
+          //validPackets++;
 
-    // Maintain strict 1 ms cycle delay
-    vTaskDelayUntil(&xLastWakeTime, xFrequency);
+          // Extract Raw 12-bit AS5600 Axes
+          uint16_t raw1 = ((uint16_t)packet[1] << 8) | packet[2];
+          uint16_t raw2 = ((uint16_t)packet[3] << 8) | packet[4];
+
+          uint16_t rawX = SWAP_AXES ? raw2 : raw1;
+          uint16_t rawY = SWAP_AXES ? raw1 : raw2;
+
+          // Filter & Map to HID Space
+          fX = (alpha * (float)rawX) + ((1.0f - alpha) * fX);
+          fY = (alpha * (float)rawY) + ((1.0f - alpha) * fY);
+
+          int32_t hidX = getCleanHID(fX, X_MIN, X_CENTER, X_MAX, INVERT_X);
+          int32_t hidY = getCleanHID(fY, Y_MIN, Y_CENTER, Y_MAX, INVERT_Y);
+
+          Gamepad.leftStick(hidX, hidY);
+
+          // Delta Button Dispatch (0-Indexed Mapping)
+          uint32_t btns = ((uint32_t)packet[5] << 24) |
+                          ((uint32_t)packet[6] << 16) |
+                          ((uint32_t)packet[7] << 8)  |
+                          (uint32_t)packet[8];
+
+          static uint32_t lastBtns = 0;
+          if (btns != lastBtns) {
+            for (int i = 0; i < 32; i++) {
+              uint32_t mask = (1UL << i);
+              if ((btns & mask) != (lastBtns & mask)) {
+                if (btns & mask) Gamepad.pressButton(i);
+                else             Gamepad.releaseButton(i);
+              }
+            }
+            lastBtns = btns;
+          }
+
+          // Diagnostics Output (10 Hz)
+          if (millis() - lastLogTime >= 100) {
+            lastLogTime = millis();
+            int currentQueue = Serial1.available();
+            Serial.printf("[HID] X: %4d | Y: %4d | BTNs: 0x%08X || [RAW SENSORS] X: %4u | Y: %4u || [STATS] Valid: %u | CRC-Err: %u | Queue: %d B\n",
+                          hidX, hidY, btns, rawX, rawY, validPackets, crcErrors, currentQueue);
+          }
+
+        } else {
+          crcErrors++;
+        }
+      } else {
+        // Realignment Step
+        Serial1.read();
+        syncLosses++;
+      }
+    }
+
+    // --- INACTIVITY WATCHDOG ---
+    if (millis() - lastPacketTime > SLEEP_TIMEOUT_MS) {
+      enterTelemetryDeepSleep();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(1));
   }
 }
 
-/* ===========================================================
- * Setup Initialization
- * =========================================================== */
 void setup() {
-  // 1. Turn off Radios to stop core interrupt jitter
-  btStop();
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  esp_wifi_stop();
+  Serial.begin(115200);
 
-  // 2. Hardware UART2 Setup (Baud: 500,000)
-  Serial2.begin(BAUD_RATE, SERIAL_8N1, RX2_PIN, TX2_PIN);
-  Serial2.setTxBufferSize(512);
+  USB.manufacturerName("HOTAS Customs");
+  USB.productName("ESP32-S3 HOTAS Controller");
 
-  // 3. GPIO Setup for 74HC165
-  gpio_reset_pin((gpio_num_t)PIN_PL);
-  gpio_reset_pin((gpio_num_t)PIN_CP);
-  gpio_reset_pin((gpio_num_t)PIN_Q7);
+  Gamepad.begin();
+  USB.begin();
 
-  gpio_set_direction((gpio_num_t)PIN_PL, GPIO_MODE_OUTPUT);
-  gpio_set_direction((gpio_num_t)PIN_CP, GPIO_MODE_OUTPUT);
-  gpio_set_direction((gpio_num_t)PIN_Q7, GPIO_MODE_INPUT);
+  Serial1.begin(BAUD_RATE, SERIAL_8N1, RX_PIN, -1);
+  Serial1.setRxBufferSize(2048);
 
-  gpio_set_level((gpio_num_t)PIN_CP, 0);
-  gpio_set_level((gpio_num_t)PIN_PL, 1);
-
-  // 4. Dual I2C Bus Setup (400 kHz)
-  Wire.begin(21, 22);
-  Wire1.begin(32, 33);
-  Wire.setClock(400000);
-  Wire1.setClock(400000);
-
-  // Set I2C timeouts (10 ms) so a loose wire won't freeze the FreeRTOS task
-  Wire.setTimeOut(10);
-  Wire1.setTimeOut(10);
-
-  // CRITICAL FIX: Give the AS5600 hardware encoders 150ms to boot up and stabilize
-  vTaskDelay(pdMS_TO_TICKS(150));
-
-  configureAS5600Registers(Wire);
-  configureAS5600Registers(Wire1);
-
-  // Pre-seed tracking variables directly from actual hardware registers on boot
-  // Prevents defaulting to hardcoded 2048 mid-points before the first loop pass
-  lastX = readRawAngleDirect(Wire);
-  lastY = readRawAngleDirect(Wire1);
-
-  // 5. Start Telemetry Task on Core 1
-  xTaskCreatePinnedToCore(
-    FlightLoopTask,
-    "FlightTask",
-    4096,
-    NULL,
-    24,
-    &FlightTaskHandle,
-    1
-  );
+  xTaskCreatePinnedToCore(ProcessingLoop, "ProcTask", 4096, NULL, 1, NULL, 0);
 }
 
 void loop() {
-  vTaskDelete(NULL); // Delete main task thread
+  vTaskDelay(pdMS_TO_TICKS(100));
 }
